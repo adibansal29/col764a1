@@ -1,4 +1,3 @@
-
 """
 submission/custom_scorer.py — optional combined/custom scorer.
 
