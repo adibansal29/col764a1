@@ -9,6 +9,12 @@ pytest>=7.0
 # Using pybind11 instead of Cython is also fine — add it here yourself.
 Cython>=3.0
 
+# Vectorised scoring in submission/bm25.py. Explicitly permitted by the
+# assignment (Section 4.1, "numerical libraries (NumPy) are fine"); bm25.py
+# falls back to a pure-Python path if the import fails, so this is a
+# performance dependency rather than a hard one.
+numpy>=1.24
+
 # Needed only for scripts/download_full_corpus.py (fetching the real
 # assignment corpus). Not required to run the toy set or the harness itself.
 ir_datasets>=0.5.5
