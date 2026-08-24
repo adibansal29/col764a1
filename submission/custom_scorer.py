@@ -54,11 +54,18 @@ times longer, so this is the most expensive thing in the submission by some
 margin.  It also needs a forward index, which is built once at load time and
 never persisted — see submission/forward_index.py for why that trade is the
 right way round given how the assignment scores index size against load time.
+
+A collection-frequency discount on expansion terms (rank by contribution to KL
+divergence against the collection, rather than by P(w|R) alone) was tried and
+cross-validated: no change in ranking quality, roughly 20% less query latency.
+Not shipped — an unmoved 70%-weighted metric isn't worth trading against a
+±10%-weighted one, and the codebase is simpler with one term-selection rule
+instead of two.
 """
 from collections import Counter, defaultdict
 from operator import itemgetter
 from heapq import nlargest
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from submission import bm25, forward_index
 from submission.forward_index import ForwardIndex
@@ -146,6 +153,26 @@ def relevance_model(query: str, k1: float, b: float,
     return {vocabulary[term_id]: weight / mass for term_id, weight in top_terms}
 
 
+def interpolate(query_weights: Mapping[str, float],
+                expansion: Mapping[str, float],
+                lam: float) -> Dict[str, float]:
+    """The RM3 interpolation, lam * P(w|Q) + (1 - lam) * P(w|R).
+
+    Both halves arrive as probability distributions, so lam divides a fixed unit
+    of weight between them and stays comparable across queries of different
+    lengths.  Split out from score() because a parameter sweep varying only lam
+    can reuse one relevance model across every value of it — the model does not
+    depend on lam.
+    """
+    query_mass = sum(query_weights.values())
+    weights: Dict[str, float] = {
+        term: lam * count / query_mass for term, count in query_weights.items()
+    }
+    for term, weight in expansion.items():
+        weights[term] = weights.get(term, 0.0) + (1.0 - lam) * weight
+    return weights
+
+
 def score(query: str, k: int,
           k1: float = 1.2, b: float = 0.75,
           fb_docs: int = FB_DOCS,
@@ -168,14 +195,4 @@ def score(query: str, k: int,
     if not expansion:
         return bm25.score_weighted(query_weights, k, k1, b)
 
-    # Both halves are probability distributions before interpolation, so lam
-    # divides a fixed unit of weight between them and stays comparable across
-    # queries of different lengths.
-    query_mass = sum(query_weights.values())
-    weights: Dict[str, float] = {
-        term: lam * count / query_mass for term, count in query_weights.items()
-    }
-    for term, weight in expansion.items():
-        weights[term] = weights.get(term, 0.0) + (1.0 - lam) * weight
-
-    return bm25.score_weighted(weights, k, k1, b)
+    return bm25.score_weighted(interpolate(query_weights, expansion, lam), k, k1, b)
