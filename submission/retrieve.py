@@ -37,27 +37,37 @@ value being submitted is obvious at a glance rather than buried in a call.
 """
 from typing import List, Optional, Tuple
 
-from submission import bm25
+from submission import bm25, custom_scorer
 from submission.corpus_utils import load_corpus
 from submission.indexer import InvertedIndex
 
 # BM25 parameters for the submitted run, from the grid search in
 # scripts/sweep_bm25.py over the 50 released dev topics (assignment Section 8).
 #
-# k1 well above the textbook 1.2-2.0 is not a typo. TREC-COVID is scientific
-# abstracts, where a term repeated through a paper genuinely signals what the
-# paper is about, so the usual saturation is too aggressive here; nDCG@10 climbs
-# steadily to about k1=3.4 and only then flattens. The sweep had to widen its
-# own k1 ceiling twice before the optimum stopped sitting on the boundary.
+# Re-swept after every tokeniser change, which is not optional. Stopwords and
+# then stemming each shifted avgdl and the vocabulary, and b normalises against
+# avgdl: measured at the previous optimum, each change looked like a regression
+# when it was only ever the parameters being stale.
+#
+# The optimum moved a long way as the tokeniser improved:
+#   raw text          k1=3.55  b=0.575   nDCG@10 0.6241
+#   + stopwords       k1=2.85  b=0.475   nDCG@10 0.6307
+#   + Porter stems    k1=2.00  b=0.600   nDCG@10 0.6725
+# k1 falling from 3.55 towards the textbook range is the interesting part. A
+# high k1 weakens term-frequency saturation, which was compensating for a
+# tokeniser that split "coronavirus" and "coronaviruses" into separate terms and
+# so undercounted how often a document really discussed the topic. With stemming
+# folding those together the counts are honest, and the compensation is no
+# longer wanted.
 #
 # These are the centre of the best-scoring neighbourhood rather than the single
-# best cell. Over 50 topics the standard error on mean nDCG@10 is +/-0.037, and
-# 158 of 325 settings sit within one standard error of the peak, so the peak
-# cell is not meaningfully better than its neighbours — just luckier on these
+# best cell. Over 50 topics the standard error on mean nDCG@10 is +/-0.036, and
+# 137 of 237 settings sit within one standard error of the peak, so the peak
+# cell is not meaningfully better than its neighbours - just luckier on these
 # particular topics. A central choice should hold up better on the held-out
 # topics, which is the point of tuning on dev at all.
-SCORER_K1 = 3.55
-SCORER_B = 0.575
+SCORER_K1 = 2.0
+SCORER_B = 0.6
 
 # ---------------------------------------------------------------------------
 # Module-level state. load_index() populates this; retrieve() reads it.
@@ -93,7 +103,7 @@ def load_index(index_dir: str) -> None:
     """
     global _INDEX
     _INDEX = InvertedIndex.load(index_dir)
-    bm25.build(_INDEX)
+    custom_scorer.build(_INDEX)
 
 
 def retrieve(query: str, k: int = 10) -> List[Tuple[str, float]]:
@@ -107,4 +117,4 @@ def retrieve(query: str, k: int = 10) -> List[Tuple[str, float]]:
             "manually, do the same."
         )
 
-    return bm25.score(query, k, k1=SCORER_K1, b=SCORER_B)
+    return custom_scorer.score(query, k, k1=SCORER_K1, b=SCORER_B)

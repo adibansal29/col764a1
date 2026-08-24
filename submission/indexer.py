@@ -67,7 +67,58 @@ from itertools import accumulate
 from operator import sub as _sub
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from submission.porter import stem as porter_stem
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+# Closed-class English function words, dropped at index time so they cost
+# nothing on disk and nothing per query.
+#
+# Deliberately a fixed list rather than a document-frequency cutoff. A cutoff
+# looks principled and is badly wrong on a collection this topically narrow:
+# measured over the assignment corpus, df >= 30% sweeps up "covid" (33.8%),
+# "19" (35.9%) and "results" (30.1%). On a corpus where every document is about
+# one subject, the most frequent content words are the subject. Function words
+# are safe because they are syntactic — they carry no topical information at
+# any frequency, which is a property of the word class, not of this corpus.
+#
+# Three departures from the standard English list, each measured rather than
+# assumed:
+#   - "i" stays.  A stock list drops it as a pronoun; here it is 5.5% of
+#     documents (IDF ~2.9), almost all of it roman numerals — "phase I trials".
+#     Academic abstracts do not say "I".
+#   - single letters b, c, d, e, m, o, t, y stay.  Hepatitis B/C, vitamin D/E,
+#     T cell. All under 6% of documents, so they discriminate well.
+#   - "s" goes.  At 13.5% it is almost entirely the tail of "patient's" once
+#     the tokeniser has split on the apostrophe, and means nothing alone.
+#
+# Removing "a" (73%) does cost "vitamin A" and "hepatitis A" a token. At IDF
+# 0.32 it was contributing almost nothing to those queries anyway, against
+# 125k postings walked every time it appears in one.
+STOPWORDS = frozenset("""
+a about above after again against ain all am an and any are aren as at
+be because been before being below between both but by
+can couldn
+did didn do does doesn doing don down during
+each few for from further
+had hadn has hasn have haven having he her here hers herself him himself his
+how
+if in into is isn it its itself
+just
+ll
+ma me mightn more most mustn my myself
+needn no nor not now
+of off on once only or other ought our ours ourselves out over own
+re
+same shan she should shouldn so some such
+than that the their theirs them themselves then there these they this those
+through to too
+under until up
+ve very
+was wasn we were weren what when where which while who whom why will with won
+would wouldn
+you your yours yourself yourselves
+""".split())
 
 FORMAT_VERSION = 1
 
@@ -75,15 +126,52 @@ FORMAT_VERSION = 1
 # disk.  Without this, experimenting with stemming or a stopword list and
 # forgetting to rebuild shows up as mysteriously poor rankings rather than as an
 # error, which is a genuinely horrible afternoon.
-TOKENIZER_VERSION = 1
+#   1 -> lowercase alphanumeric
+#   2 -> the above, minus STOPWORDS
+#   3 -> the above, Porter-stemmed
+TOKENIZER_VERSION = 3
 
 _ZLIB_POSTINGS = 6  # the big buffer; level 9 costs build time for ~3% of size
 _ZLIB_TEXT = 9      # small, highly redundant blobs — worth the extra effort
 
 
+# Stemming is a pure function of the word, and a corpus asks for the same word
+# over and over: ~26M tokens across ~207k distinct terms here, so memoising
+# turns 26M rewrites into 207k.  The cache lives with the tokeniser rather than
+# in porter.py because this is where the hot loop is; the algorithm itself stays
+# a pure function.  Unbounded on purpose — a vocabulary is small, and evicting
+# from it would only mean recomputing.
+_STEM_CACHE: Dict[str, str] = {}
+
+
 def tokenize(text: str) -> List[str]:
-    """Lowercase, alphanumeric-only tokenisation."""
-    return _TOKEN_RE.findall(text.lower())
+    """Lowercase, alphanumeric-only tokenisation, stopwords dropped and the rest
+    Porter-stemmed.
+
+    Documents and queries both come through here, so the two stay consistent by
+    construction: a word that is not indexed cannot be searched for, and a
+    query term is reduced exactly as the documents' terms were.
+
+    Stopwords are matched against the raw token, before stemming, which is the
+    usual order (it is what Lucene's EnglishAnalyzer does) and the cheaper one —
+    roughly 40% of tokens never reach the stemmer.  The cost is that a word like
+    "wills" stems to "will" and lands in the index even though "will" is a
+    stopword; those postings are simply never asked for, since queries are
+    filtered the same way.
+    """
+    # Bound locally — this runs tens of millions of times during a build, and a
+    # global lookup per token is not free.
+    stopwords = STOPWORDS
+    cache = _STEM_CACHE
+    tokens = []
+    for token in _TOKEN_RE.findall(text.lower()):
+        if token in stopwords:
+            continue
+        stemmed = cache.get(token)
+        if stemmed is None:
+            stemmed = cache[token] = porter_stem(token)
+        tokens.append(stemmed)
+    return tokens
 
 
 # --------------------------------------------------------------------------
@@ -266,7 +354,12 @@ class InvertedIndex:
     # -- lookup ------------------------------------------------------------
 
     def document_frequency(self, term: str) -> int:
-        """Number of documents containing `term` at least once."""
+        """Number of documents containing `term` at least once.
+
+        `term` is an indexed term, i.e. whatever tokenize() produced — stemmed,
+        and never a stopword.  Passing a raw word silently returns 0 once
+        stemming is on ("coffee" is not in the index; "coffe" is).
+        """
         tid = self._term_id.get(term)
         return self._df[tid] if tid is not None else 0
 

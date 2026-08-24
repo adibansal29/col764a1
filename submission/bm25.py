@@ -55,7 +55,7 @@ import math
 from array import array
 from collections import Counter
 from heapq import nlargest
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from submission.indexer import InvertedIndex, tokenize
 
@@ -73,6 +73,14 @@ _norms: Optional[array] = None
 _norm_key: Optional[Tuple[float, float]] = None
 _norms_np = None  # zero-copy NumPy view of _norms
 _dense = None     # reusable accumulator, one slot per document
+
+
+def _require_index() -> None:
+    if _index is None:
+        raise RuntimeError(
+            "bm25.build(index) must run before scoring — retrieve.py does that "
+            "from load_index()."
+        )
 
 
 def build(index: InvertedIndex) -> None:
@@ -132,14 +140,20 @@ def score_doc_ints(query: str, k1: float = 1.2, b: float = 0.75) -> Dict[int, fl
     signal before the top-k cut, rather than round-tripping through doc_id
     strings and back.
     """
-    if _index is None:
-        raise RuntimeError(
-            "bm25.build(index) must run before scoring — retrieve.py does that "
-            "from load_index()."
-        )
+    return weighted_doc_ints(Counter(tokenize(query)), k1, b)
 
+
+def weighted_doc_ints(weights: Mapping[str, float],
+                      k1: float = 1.2, b: float = 0.75) -> Dict[int, float]:
+    """As score_doc_ints, but over an explicit {term: weight} query.
+
+    A plain query is the special case where the weights are the term counts —
+    which is what the sum over q1..qn in the BM25 formula amounts to. Relevance
+    feedback (custom_scorer.py) supplies real-valued weights instead.
+    """
+    _require_index()
     scores: Dict[int, float] = {}
-    if _index.N == 0:
+    if _index.N == 0 or not weights:
         return scores
 
     norms = _length_norms(k1, b)
@@ -147,26 +161,26 @@ def score_doc_ints(query: str, k1: float = 1.2, b: float = 0.75) -> Dict[int, fl
     postings_for = _index.postings
     get_score = scores.get
 
-    # Counter rather than the raw token list: a term repeated in the query
-    # contributes once per occurrence to the sum over q1..qn, and folding that
-    # count into the weight reaches the same answer while decoding the postings
-    # list once instead of once per repeat.
-    for term, qtf in Counter(tokenize(query)).items():
+    for term, weight in weights.items():
         entry = postings_for(term)
         if entry is None:
             continue
         doc_ints, tfs = entry
-        weight = idf(term) * k1_plus_1 * qtf
+        factor = idf(term) * k1_plus_1 * weight
         for doc_int, tf in zip(doc_ints, tfs):
-            contribution = weight * tf / (tf + norms[doc_int])
+            contribution = factor * tf / (tf + norms[doc_int])
             previous = get_score(doc_int)
             scores[doc_int] = contribution if previous is None else previous + contribution
 
     return scores
 
 
-def _score_dense(query: str, k: int, k1: float, b: float) -> List[Tuple[str, float]]:
-    """NumPy path: accumulate into a dense array, then partition for the top k."""
+def _weighted_dense(weights: Mapping[str, float], k1: float, b: float):
+    """NumPy path: accumulate into a dense array over all documents.
+
+    Returns None when no query term is in the index, which is not the same as
+    every document scoring zero.
+    """
     total = _dense
     total.fill(0.0)
     _length_norms(k1, b)
@@ -175,24 +189,25 @@ def _score_dense(query: str, k: int, k1: float, b: float) -> List[Tuple[str, flo
     postings_raw = _index.postings_raw
     matched = False
 
-    for term, qtf in Counter(tokenize(query)).items():
+    for term, weight in weights.items():
         raw = postings_raw(term)
         if raw is None:
             continue
         gap_bytes, gap_width, tf_bytes, tf_width = raw
-        # Doc ids within one postings list are distinct, so this fancy-index
-        # add cannot collide with itself and does not need the much slower
+        # Doc ids within one postings list are distinct, so this fancy-index add
+        # cannot collide with itself and does not need the much slower
         # np.add.at; different terms are separate statements and accumulate.
         doc_ints = _np.cumsum(_np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]),
                               dtype=_np.intp)
         tfs = _np.frombuffer(tf_bytes, dtype=_DTYPE[tf_width]).astype(_np.float64)
-        weight = idf(term) * k1_plus_1 * qtf
-        total[doc_ints] += weight * tfs / (tfs + norms[doc_ints])
+        factor = idf(term) * k1_plus_1 * weight
+        total[doc_ints] += factor * tfs / (tfs + norms[doc_ints])
         matched = True
 
-    if not matched:
-        return []
+    return total if matched else None
 
+
+def _top_k_dense(total, k: int) -> List[Tuple[str, float]]:
     depth = min(k, total.size)
     candidates = _np.argpartition(total, -depth)[-depth:]
     # IDF is strictly positive under the +1 smoothing, so any document that
@@ -204,7 +219,7 @@ def _score_dense(query: str, k: int, k1: float, b: float) -> List[Tuple[str, flo
 
     # argpartition chooses arbitrarily between documents tied at the cut, so
     # take its k-th score only as a threshold and re-select everything at or
-    # above it.  Otherwise which of two equal-scoring documents survives to the
+    # above it. Otherwise which of two equal-scoring documents survives to the
     # top k depends on partition internals rather than on anything defensible.
     # flatnonzero returns ascending indices, so the stable sort by descending
     # score leaves ties in ascending doc_int order.
@@ -215,13 +230,11 @@ def _score_dense(query: str, k: int, k1: float, b: float) -> List[Tuple[str, flo
     return [(doc_ids[int(d)], float(total[d])) for d in candidates]
 
 
-def _score_sparse(query: str, k: int, k1: float, b: float) -> List[Tuple[str, float]]:
-    """Fallback path, for a environment without NumPy."""
-    scores = score_doc_ints(query, k1, b)
+def _top_k_sparse(scores: Dict[int, float], k: int) -> List[Tuple[str, float]]:
     if not scores:
         return []
     # nlargest rather than a full sort: the dict routinely holds tens of
-    # thousands of documents and only k survive.  Ranking on (score, -doc_int)
+    # thousands of documents and only k survive. Ranking on (score, -doc_int)
     # rather than score alone settles ties at the cut the same way the NumPy
     # path does, so the two agree document for document.
     doc_ids = _index.doc_ids
@@ -229,16 +242,49 @@ def _score_sparse(query: str, k: int, k1: float, b: float) -> List[Tuple[str, fl
     return [(doc_ids[doc_int], value) for doc_int, value in top]
 
 
+def score_weighted(weights: Mapping[str, float], k: int,
+                   k1: float = 1.2, b: float = 0.75) -> List[Tuple[str, float]]:
+    """Rank by BM25 over an explicit {term: weight} query."""
+    _require_index()
+    if k <= 0 or _index.N == 0 or not weights:
+        return []
+    if _np is not None:
+        total = _weighted_dense(weights, k1, b)
+        return [] if total is None else _top_k_dense(total, k)
+    return _top_k_sparse(weighted_doc_ints(weights, k1, b), k)
+
+
+def top_doc_ints(weights: Mapping[str, float], k: int,
+                 k1: float = 1.2, b: float = 0.75) -> List[Tuple[int, float]]:
+    """The same ranking score_weighted() produces, but as (doc_int, score) and
+    without the doc_id lookup.
+
+    Relevance feedback wants the top documents in order to read them, not to
+    report them, and doc_ints are what the forward index is keyed by.
+    """
+    _require_index()
+    if k <= 0 or _index.N == 0 or not weights:
+        return []
+    if _np is not None:
+        total = _weighted_dense(weights, k1, b)
+        if total is None:
+            return []
+        depth = min(k, total.size)
+        candidates = _np.argpartition(total, -depth)[-depth:]
+        candidates = candidates[total[candidates] > 0.0]
+        if candidates.size == 0:
+            return []
+        candidates = candidates[_np.argsort(-total[candidates], kind="stable")]
+        return [(int(d), float(total[d])) for d in candidates]
+    scores = weighted_doc_ints(weights, k1, b)
+    return nlargest(k, scores.items(), key=lambda pair: (pair[1], -pair[0]))
+
+
 def score(query: str, k: int, k1: float = 1.2, b: float = 0.75) -> List[Tuple[str, float]]:
     """Return up to k (doc_id, score) pairs for `query`, BM25-ranked, highest
     score first."""
-    if _index is None:
-        raise RuntimeError(
-            "bm25.build(index) must run before scoring — retrieve.py does that "
-            "from load_index()."
-        )
-    if k <= 0 or _index.N == 0:
-        return []
-    if _np is not None:
-        return _score_dense(query, k, k1, b)
-    return _score_sparse(query, k, k1, b)
+    # Counter rather than the raw token list: a term repeated in the query
+    # contributes once per occurrence to the sum over q1..qn, and folding that
+    # count into the weight reaches the same answer while decoding the postings
+    # list once instead of once per repeat.
+    return score_weighted(Counter(tokenize(query)), k, k1, b)
