@@ -61,6 +61,12 @@ cross-validated: no change in ranking quality, roughly 20% less query latency.
 Not shipped — an unmoved 70%-weighted metric isn't worth trading against a
 ±10%-weighted one, and the codebase is simpler with one term-selection rule
 instead of two.
+
+Two reformulations of the model itself — weighting feedback documents by score
+contrast rather than by raw score share, and a document-frequency cap on which
+terms may expand — were implemented, measured and rejected: both cost nDCG@10
+on this collection, monotonically.  docs/EXPERIMENTS.md has the numbers and the
+reasoning; scripts/eval_feedback_variants.py reproduces them.
 """
 from collections import Counter, defaultdict
 from operator import itemgetter
@@ -102,11 +108,10 @@ def build(index: InvertedIndex) -> None:
     global _index, _forward
     _index = index
     bm25.build(index)
-    _forward = ForwardIndex.from_inverted(index) if forward_index.available() else None
-
-
-def expansion_available() -> bool:
-    return _forward is not None
+    # Hand the transpose the postings bm25.build() just decoded — the forward
+    # index is a reordering of the same columns, not a second decode.
+    _forward = (ForwardIndex.from_inverted(index, decoded=bm25.flat_postings())
+                if forward_index.available() else None)
 
 
 def relevance_model(query: str, k1: float, b: float,

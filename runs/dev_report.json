@@ -20,11 +20,11 @@
     "beats_baseline_map@10": true
   },
   "efficiency": {
-    "index_build_seconds": 0.010066400049254298,
-    "index_load_seconds": 0.01190009992569685,
-    "index_size_bytes": 843,
-    "mean_query_latency_seconds": 0.0008573333422342936,
-    "max_query_latency_seconds": 0.002689699991606176
+    "index_build_seconds": 0.0054620999144390225,
+    "index_load_seconds": 0.008028500014916062,
+    "index_size_bytes": 911,
+    "mean_query_latency_seconds": 0.00023303334213172397,
+    "max_query_latency_seconds": 0.00039950001519173384
   },
   "per_query_metrics": {
     "q1": {

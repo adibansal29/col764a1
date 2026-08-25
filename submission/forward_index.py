@@ -3,7 +3,8 @@ submission/forward_index.py — document -> terms, derived from the inverted ind
 
 Relevance feedback needs to ask "what is in document d", which is precisely the
 question an inverted index is built not to answer.  This module transposes the
-postings once, in memory, at load time.
+postings once, in memory, at load time, reusing the decode bm25.build() has
+already done rather than reading the index's byte buffer a second time.
 
 Why derive rather than persist
 ------------------------------
@@ -33,8 +34,6 @@ except ImportError:  # pragma: no cover - exercised only where NumPy is absent
 
 from submission.indexer import InvertedIndex
 
-_DTYPE = {1: "uint8", 2: "uint16", 4: "uint32"} if _np else {}
-
 
 def available() -> bool:
     """Whether a forward index can be built in this environment."""
@@ -50,39 +49,43 @@ class ForwardIndex:
         self._offsets = offsets
 
     @classmethod
-    def from_inverted(cls, index: InvertedIndex) -> "ForwardIndex":
+    def from_inverted(cls, index: InvertedIndex, decoded) -> "ForwardIndex":
+        """Transpose already-decoded postings into per-document term lists.
+
+        `decoded` is bm25.flat_postings(): the postings decoded to
+        (doc_ints, tfs, per-term offsets) flat arrays, in vocabulary order.
+        The scorer has to decode them to answer any query at all, and this
+        transpose is a reordering of exactly those columns, so the whole
+        12M-posting decode happens once per process rather than once here and
+        once there.
+        """
         if _np is None:
             raise RuntimeError("forward_index requires NumPy; check available() first.")
-
-        # Walk every postings list once, decoding straight out of the index's
-        # byte buffer, and record (doc, term, freq) as three parallel columns.
-        doc_parts, term_parts, freq_parts = [], [], []
-        for term_id, term in enumerate(index.vocabulary):
-            gap_bytes, gap_width, tf_bytes, tf_width = index.postings_raw(term)
-            doc_ints = _np.cumsum(
-                _np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]), dtype=_np.int32
+        if decoded is None:
+            raise RuntimeError(
+                "from_inverted() needs the decoded postings from "
+                "bm25.flat_postings(); call bm25.build(index) first."
             )
-            doc_parts.append(doc_ints)
-            freq_parts.append(_np.frombuffer(tf_bytes, dtype=_DTYPE[tf_width]))
-            term_parts.append(_np.full(doc_ints.size, term_id, dtype=_np.int32))
 
-        docs = _np.concatenate(doc_parts) if doc_parts else _np.empty(0, _np.int32)
-        terms = _np.concatenate(term_parts) if term_parts else _np.empty(0, _np.int32)
-        freqs = (_np.concatenate(freq_parts).astype(_np.int32)
-                 if freq_parts else _np.empty(0, _np.int32))
-        del doc_parts, term_parts, freq_parts
+        docs, freqs, term_offsets = decoded
+        # Term id per posting: each term owns a contiguous run whose length is
+        # its df, which is what the offsets already encode.
+        per_term = _np.diff(term_offsets)
+        terms = _np.repeat(_np.arange(per_term.size, dtype=_np.int32), per_term)
 
         # Grouping by document is a sort on a small-range integer key, which
         # argsort handles as a radix pass rather than a comparison sort.
         order = _np.argsort(docs, kind="stable")
         term_ids = terms[order]
-        term_freqs = freqs[order]
+        # The decoded tfs arrive as float64 (that is what the scorer wants);
+        # they are small integers, so store them back at 4 bytes.
+        term_freqs = freqs[order].astype(_np.int32, copy=False)
 
         counts = _np.bincount(docs, minlength=index.N)
-        offsets = _np.zeros(index.N + 1, dtype=_np.int64)
-        _np.cumsum(counts, out=offsets[1:])
+        doc_offsets = _np.zeros(index.N + 1, dtype=_np.int64)
+        _np.cumsum(counts, out=doc_offsets[1:])
 
-        return cls(term_ids, term_freqs, offsets)
+        return cls(term_ids, term_freqs, doc_offsets)
 
     def terms(self, doc_int: int) -> Tuple[Optional["_np.ndarray"], Optional["_np.ndarray"]]:
         """(term_ids, term_freqs) for one document, as views into the buffers."""

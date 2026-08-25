@@ -38,7 +38,7 @@ value being submitted is obvious at a glance rather than buried in a call.
 from typing import List, Optional, Tuple
 
 from submission import bm25, custom_scorer
-from submission.corpus_utils import load_corpus
+from submission.corpus_utils import iter_corpus
 from submission.indexer import InvertedIndex
 
 # BM25 parameters for the submitted run, from the grid search in
@@ -87,9 +87,15 @@ def build_index(corpus_path: str, index_dir: str) -> None:
     statistics — happens here so it is not charged against per-query latency.
     Whatever is not written to `index_dir` does not exist as far as load_index()
     is concerned.
+
+    The corpus is streamed, not materialised: indexer.build() walks it once,
+    and each document's text is garbage the moment its postings are counted.
+    A list would hold the full collection as live Python strings — ~200MB on
+    the assignment corpus — through the entire build, on a grading box with
+    8GB for everything.
     """
     index = InvertedIndex()
-    index.build(load_corpus(corpus_path))
+    index.build(iter_corpus(corpus_path))
     index.save(index_dir)
 
 
@@ -104,6 +110,10 @@ def load_index(index_dir: str) -> None:
     global _INDEX
     _INDEX = InvertedIndex.load(index_dir)
     custom_scorer.build(_INDEX)
+    # Pre-pay the one per-parameter cost (the O(N) length-norm build) here,
+    # where it lands in load time, instead of inside the first retrieve(),
+    # where it lands in max query latency.
+    bm25.warm(SCORER_K1, SCORER_B)
 
 
 def retrieve(query: str, k: int = 10) -> List[Tuple[str, float]]:

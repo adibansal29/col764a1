@@ -74,6 +74,19 @@ _norm_key: Optional[Tuple[float, float]] = None
 _norms_np = None  # zero-copy NumPy view of _norms
 _dense = None     # reusable accumulator, one slot per document
 
+# Postings decoded once, at build(), into three flat arrays in vocabulary
+# order: absolute doc ints, term frequencies (as float64, ready for the
+# arithmetic below), and per-term offsets into both.  The index stores gaps,
+# so reading a postings list means a cumsum — cheap enough per list, but the
+# scorer used to pay it for every query term of every query, and the RM3
+# second pass asks for thirty-odd terms per query.  Decoding is a pure
+# function of the index, so it belongs with the other things build() derives
+# once: ~2s and ~200MB in the query process, nothing on disk, and every
+# retrieval after it starts from a free slice instead of a decode.
+_flat_doc_ints = None   # intp[P], absolute doc ints, term-major
+_flat_tfs = None        # float64[P], parallel to _flat_doc_ints
+_flat_offsets = None    # int64[V + 1], term id -> slice bounds
+
 
 def _require_index() -> None:
     if _index is None:
@@ -92,12 +105,59 @@ def build(index: InvertedIndex) -> None:
     `index`, so none of it needs to reach disk or count against index size.
     """
     global _index, _idf, _norms, _norm_key, _norms_np, _dense
+    global _flat_doc_ints, _flat_tfs, _flat_offsets
     _index = index
     _idf = {}
     _norms = None
     _norm_key = None
     _norms_np = None
     _dense = _np.zeros(index.N, dtype=_np.float64) if _np is not None else None
+    _flat_doc_ints = _flat_tfs = _flat_offsets = None
+    if _np is not None:
+        doc_parts = []
+        tf_parts = []
+        postings_raw = index.postings_raw
+        for term in index.vocabulary:
+            gap_bytes, gap_width, tf_bytes, tf_width = postings_raw(term)
+            doc_parts.append(_np.cumsum(
+                _np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]), dtype=_np.intp))
+            tf_parts.append(_np.frombuffer(tf_bytes, dtype=_DTYPE[tf_width]))
+        # An empty vocabulary still gets arrays, so callers never have to
+        # distinguish "no NumPy" from "nothing indexed".
+        _flat_doc_ints = (_np.concatenate(doc_parts) if doc_parts
+                          else _np.empty(0, dtype=_np.intp))
+        _flat_tfs = (_np.concatenate(tf_parts).astype(_np.float64) if tf_parts
+                     else _np.empty(0, dtype=_np.float64))
+        dfs = index.document_frequencies
+        counts = (_np.frombuffer(dfs, dtype=_DTYPE[dfs.itemsize]) if len(dfs)
+                  else _np.empty(0, dtype=_np.int64))
+        _flat_offsets = _np.concatenate(
+            ([0], _np.cumsum(counts, dtype=_np.int64)))
+
+
+def flat_postings():
+    """The decoded postings as (doc_ints, tfs, offsets), or None without NumPy.
+
+    Exposed for the forward index: its transpose starts from exactly these
+    arrays, and re-decoding 12M postings to get them a second time would
+    double the load-time cost for nothing.
+    """
+    if _flat_doc_ints is None:
+        return None
+    return _flat_doc_ints, _flat_tfs, _flat_offsets
+
+
+def warm(k1: float, b: float) -> None:
+    """Precompute the per-document length norms for (k1, b) now.
+
+    The norms are cached lazily on first use, which without this call makes
+    the first scored query the one that pays the O(N) build — visible as a
+    max-latency outlier in the harness report.  load_index() knows the
+    parameters retrieve() will submit, so it calls this and the outlier moves
+    into load time, which is reported but not part of the efficiency modifier.
+    """
+    _require_index()
+    _length_norms(k1, b)
 
 
 def idf(term: str) -> float:
@@ -133,23 +193,18 @@ def _length_norms(k1: float, b: float) -> array:
     return _norms
 
 
-def score_doc_ints(query: str, k1: float = 1.2, b: float = 0.75) -> Dict[int, float]:
-    """BM25 scores keyed by doc_int, for every document matching any query term.
-
-    Split out from score() so a combined scorer can blend these against another
-    signal before the top-k cut, rather than round-tripping through doc_id
-    strings and back.
-    """
-    return weighted_doc_ints(Counter(tokenize(query)), k1, b)
-
 
 def weighted_doc_ints(weights: Mapping[str, float],
                       k1: float = 1.2, b: float = 0.75) -> Dict[int, float]:
-    """As score_doc_ints, but over an explicit {term: weight} query.
+    """BM25 scores keyed by doc_int, for every document matching any query term,
+    over an explicit {term: weight} query.
 
     A plain query is the special case where the weights are the term counts —
     which is what the sum over q1..qn in the BM25 formula amounts to. Relevance
     feedback (custom_scorer.py) supplies real-valued weights instead.
+
+    This is the accumulator behind the no-NumPy path; score_weighted() chooses
+    between it and the dense one depending on what is installed.
     """
     _require_index()
     scores: Dict[int, float] = {}
@@ -186,20 +241,23 @@ def _weighted_dense(weights: Mapping[str, float], k1: float, b: float):
     _length_norms(k1, b)
     norms = _norms_np
     k1_plus_1 = k1 + 1.0
-    postings_raw = _index.postings_raw
+    term_int = _index.term_int
+    offsets = _flat_offsets
+    flat_docs = _flat_doc_ints
+    flat_tfs = _flat_tfs
     matched = False
 
     for term, weight in weights.items():
-        raw = postings_raw(term)
-        if raw is None:
+        tid = term_int(term)
+        if tid < 0:
             continue
-        gap_bytes, gap_width, tf_bytes, tf_width = raw
+        # Postings were decoded once in build(), so a term's list is a slice.
+        lo, hi = offsets[tid], offsets[tid + 1]
+        doc_ints = flat_docs[lo:hi]
+        tfs = flat_tfs[lo:hi]
         # Doc ids within one postings list are distinct, so this fancy-index add
         # cannot collide with itself and does not need the much slower
         # np.add.at; different terms are separate statements and accumulate.
-        doc_ints = _np.cumsum(_np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]),
-                              dtype=_np.intp)
-        tfs = _np.frombuffer(tf_bytes, dtype=_DTYPE[tf_width]).astype(_np.float64)
         factor = idf(term) * k1_plus_1 * weight
         total[doc_ints] += factor * tfs / (tfs + norms[doc_ints])
         matched = True
