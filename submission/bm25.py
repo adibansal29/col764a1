@@ -2,7 +2,7 @@
 submission/bm25.py — Okapi BM25 ranking.
 
 Required component (assignment Section 4.1): "a BM25 implementation with
-tunable k1 and b."  See the assignment background (Section 3) for the
+tunable k1 and b." See the assignment background (Section 3) for the
 Robertson & Walker / Robertson & Zaragoza references this is based on.
 
 BM25 score for a query Q = q1...qn against document D:
@@ -10,46 +10,22 @@ BM25 score for a query Q = q1...qn against document D:
     score(D, Q) = sum_i  IDF(qi) * ( tf(qi, D) * (k1 + 1) )
                                    / ( tf(qi, D) + k1 * (1 - b + b * |D| / avgdl) )
 
-with the +1-smoothed Robertson-Sparck Jones IDF, which stays non-negative even
-for a term occurring in more than half the collection:
+A standard IDF variant (Robertson-Sparck Jones, +1-smoothed so it stays
+non-negative even for terms occurring in more than half the corpus):
 
     IDF(qi) = ln( (N - df(qi) + 0.5) / (df(qi) + 0.5) + 1 )
 
+where:
+    N        = number of documents in the corpus
+    df(qi)   = number of documents containing qi
+    tf(qi,D) = term frequency of qi in D
+    |D|      = length of D in tokens
+    avgdl    = average document length across the corpus
+
 k1 (typically 1.2-2.0) controls term-frequency saturation; b (in [0, 1])
-controls document-length normalisation.  Both stay parameters all the way down
-— nothing here bakes in a value — because the report needs a sweep over them
-(assignment Section 8).
-
-Shape of the implementation
----------------------------
-`build()` runs once per process, from retrieve.load_index(); `score()` runs once
-per query.  Anything depending only on the index therefore belongs in the
-former, and the interesting case is the length-normalisation denominator:
-
-    k1 * (1 - b + b * |D| / avgdl)
-
-That is a per-document constant once k1 and b are fixed — no query term appears
-in it — so it is computed once across all N documents and cached, keyed on
-(k1, b).  The inner loop then costs one array index where it would otherwise
-pay a divide, two adds and two multiplies on every posting.  Keying the cache
-on the parameters rather than computing it in build() is what keeps a k1/b
-sweep cheap: each setting pays for one recompute and amortises it over every
-query scored under that setting.
-
-There are two scoring paths, and they compute the same thing.  The NumPy one
-accumulates into a dense array over all N documents and never drops into a
-Python-level loop over postings; the fallback accumulates into a dict keyed by
-doc_int, touching only documents that contain a query term.  Measured on the
-50 TREC-COVID dev topics, which average ~480k postings a query: 8.1 ms against
-118 ms, same top-10, zero difference in the scores themselves.  The dict path
-sounds like it should win — it visits fewer documents — but it pays Python
-interpreter overhead on every posting, and at this corpus size that dominates
-the cost of zeroing and scanning 171k float64 slots in C.
-
-NumPy is optional rather than assumed.  The assignment permits it (Section 4.1,
-"numerical libraries (NumPy) are fine") and it is declared in requirements.txt,
-but an ImportError here would be a zero rather than a slow run, so the fallback
-stays wired up and tested.
+controls document-length normalisation strength. Both must be exposed as
+parameters, not hard-coded — you need to sweep them for your report
+(assignment Section 8, "parameter search procedure for k1, b").
 """
 import math
 from array import array
@@ -74,15 +50,10 @@ _norm_key: Optional[Tuple[float, float]] = None
 _norms_np = None  # zero-copy NumPy view of _norms
 _dense = None     # reusable accumulator, one slot per document
 
-# Postings decoded once, at build(), into three flat arrays in vocabulary
-# order: absolute doc ints, term frequencies (as float64, ready for the
-# arithmetic below), and per-term offsets into both.  The index stores gaps,
-# so reading a postings list means a cumsum — cheap enough per list, but the
-# scorer used to pay it for every query term of every query, and the RM3
-# second pass asks for thirty-odd terms per query.  Decoding is a pure
-# function of the index, so it belongs with the other things build() derives
-# once: ~2s and ~200MB in the query process, nothing on disk, and every
-# retrieval after it starts from a free slice instead of a decode.
+# Postings decoded once at build() into three flat arrays in vocabulary order:
+# doc ints, term frequencies, and per-term offsets. The index stores gaps, so
+# reading a list means a cumsum; doing it here instead of per query costs ~2s
+# and ~200MB once, and makes every later retrieval a slice.
 _flat_doc_ints = None   # intp[P], absolute doc ints, term-major
 _flat_tfs = None        # float64[P], parallel to _flat_doc_ints
 _flat_offsets = None    # int64[V + 1], term id -> slice bounds
@@ -97,13 +68,16 @@ def _require_index() -> None:
 
 
 def build(index: InvertedIndex) -> None:
-    """Bind the index this module scores against.
+    """Optional: precompute anything BM25-specific (e.g. cached IDF values
+    per term) from the InvertedIndex built in indexer.py.
 
-    Called from retrieve.load_index(), not retrieve.build_index() — the harness
-    runs those in separate processes, so the caches below only need to exist in
-    the process that also answers queries.  Everything cached here derives from
-    `index`, so none of it needs to reach disk or count against index size.
-    """
+    Call this from retrieve.load_index(), not retrieve.build_index() —
+    the harness runs those two in separate processes, so any cache this
+    creates only needs to exist in the process that also calls
+    retrieve(). If you want a precomputed cache to persist across the
+    build/load boundary too, write it out via InvertedIndex.save() instead
+    (it then counts toward your index-size score) and rebuild the cache
+    here from the loaded index."""
     global _index, _idf, _norms, _norm_key, _norms_np, _dense
     global _flat_doc_ints, _flat_tfs, _flat_offsets
     _index = index
@@ -136,11 +110,10 @@ def build(index: InvertedIndex) -> None:
 
 
 def flat_postings():
-    """The decoded postings as (doc_ints, tfs, offsets), or None without NumPy.
+    """Decoded postings as (doc_ints, tfs, offsets), or None without NumPy.
 
-    Exposed for the forward index: its transpose starts from exactly these
-    arrays, and re-decoding 12M postings to get them a second time would
-    double the load-time cost for nothing.
+    The forward index transposes exactly these, so sharing them avoids decoding
+    12M postings twice.
     """
     if _flat_doc_ints is None:
         return None
@@ -148,13 +121,11 @@ def flat_postings():
 
 
 def warm(k1: float, b: float) -> None:
-    """Precompute the per-document length norms for (k1, b) now.
+    """Build the length norms for (k1, b) now.
 
-    The norms are cached lazily on first use, which without this call makes
-    the first scored query the one that pays the O(N) build — visible as a
-    max-latency outlier in the harness report.  load_index() knows the
-    parameters retrieve() will submit, so it calls this and the outlier moves
-    into load time, which is reported but not part of the efficiency modifier.
+    They are cached lazily otherwise, which makes the first query pay an O(N)
+    cost no other query pays -- a visible max-latency outlier. load_index()
+    knows which parameters retrieve() will use, so it can pay it up front.
     """
     _require_index()
     _length_norms(k1, b)
@@ -163,9 +134,8 @@ def warm(k1: float, b: float) -> None:
 def idf(term: str) -> float:
     """Robertson-Sparck Jones IDF, memoised.
 
-    Cached on demand rather than precomputed for the whole vocabulary: a query
-    touches a handful of terms where the vocabulary runs to a few hundred
-    thousand, and terms recur across the queries in a run.
+    On demand rather than precomputed: a query touches a handful of terms out
+    of a few hundred thousand, and they recur across queries.
     """
     value = _idf.get(term)
     if value is None:
@@ -196,15 +166,11 @@ def _length_norms(k1: float, b: float) -> array:
 
 def weighted_doc_ints(weights: Mapping[str, float],
                       k1: float = 1.2, b: float = 0.75) -> Dict[int, float]:
-    """BM25 scores keyed by doc_int, for every document matching any query term,
-    over an explicit {term: weight} query.
+    """BM25 scores keyed by doc_int, over a {term: weight} query.
 
-    A plain query is the special case where the weights are the term counts —
-    which is what the sum over q1..qn in the BM25 formula amounts to. Relevance
-    feedback (custom_scorer.py) supplies real-valued weights instead.
-
-    This is the accumulator behind the no-NumPy path; score_weighted() chooses
-    between it and the dense one depending on what is installed.
+    A plain query is the case where the weights are term counts, which is what
+    the sum over q1..qn amounts to; feedback supplies real-valued weights.
+    This is the no-NumPy accumulator.
     """
     _require_index()
     scores: Dict[int, float] = {}
@@ -314,11 +280,10 @@ def score_weighted(weights: Mapping[str, float], k: int,
 
 def top_doc_ints(weights: Mapping[str, float], k: int,
                  k1: float = 1.2, b: float = 0.75) -> List[Tuple[int, float]]:
-    """The same ranking score_weighted() produces, but as (doc_int, score) and
-    without the doc_id lookup.
+    """Same ranking as score_weighted(), but as (doc_int, score).
 
-    Relevance feedback wants the top documents in order to read them, not to
-    report them, and doc_ints are what the forward index is keyed by.
+    Feedback reads the top documents rather than reporting them, and doc_ints
+    are what the forward index is keyed by.
     """
     _require_index()
     if k <= 0 or _index.N == 0 or not weights:
@@ -339,8 +304,8 @@ def top_doc_ints(weights: Mapping[str, float], k: int,
 
 
 def score(query: str, k: int, k1: float = 1.2, b: float = 0.75) -> List[Tuple[str, float]]:
-    """Return up to k (doc_id, score) pairs for `query`, BM25-ranked, highest
-    score first."""
+    """Return up to k (doc_id, score) pairs for `query`, BM25-ranked,
+    highest score first."""
     # Counter rather than the raw token list: a term repeated in the query
     # contributes once per occurrence to the sum over q1..qn, and folding that
     # count into the weight reaches the same answer while decoding the postings

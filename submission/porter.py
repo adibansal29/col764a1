@@ -1,28 +1,19 @@
 """
-submission/porter.py — the Porter stemming algorithm.
+submission/porter.py — the Porter stemmer.
 
-Implemented from the published description (M.F. Porter, "An algorithm for
-suffix stripping", Program 14(3), 1980) rather than pulled in from a library.
-The assignment permits NLTK's stemmer, and NLTK is what this is verified
-against in development, but nothing here imports it: the grading container runs
-with networking disabled, and a missing package at scoring time is a zero
-rather than a slow run.  A few hundred lines of well-specified string rewriting
-is a better trade than that risk.
+Written from the description in Porter (1980), "An algorithm for suffix
+stripping". NLTK has one and the assignment allows it, but the grading
+container runs without network access and a missing package there is a zero,
+so this has no imports at all. Verified against NLTK during development.
 
-The algorithm strips suffixes in five ordered steps, each conditioned on the
-"measure" of what would remain.  Writing a word as
+The algorithm strips suffixes in five ordered steps, each gated on the
+"measure" of what would be left. Writing a word as [C](VC){m}[V], m is that
+repeat count -- roughly how many syllables of stem there are. Requiring m > 0
+or m > 1 before stripping is what stops "relate" losing its -ate when "rel"
+would be left.
 
-    [C] (VC){m} [V]
-
-where C is a run of consonants and V a run of vowels, m is that repeat count —
-roughly, how many syllables of stem there are.  Requiring m > 0 or m > 1 before
-stripping is what stops the algorithm reducing short words to nothing:
-"relate" keeps its -ate because dropping it would leave "rel", while
-"derivate" loses it.
-
-Y is the awkward letter: a consonant at the start of a word or after a vowel
-("toy"), a vowel after a consonant ("cry").  _cv_form below resolves it once
-per word so the rest of the algorithm can just read the pattern off.
+Y is the awkward one: a consonant at the start or after a vowel ("toy"), a
+vowel after a consonant ("cry"). _cv_form() settles it once per word.
 """
 from typing import List, Tuple
 
@@ -103,88 +94,109 @@ def _ends_cvc(word: str, form: str) -> bool:
     )
 
 
-def stem(word: str) -> str:
-    """Return the Porter stem of `word`, which must already be lowercase.
-
-    Words of two letters or fewer are returned unchanged: there is nothing to
-    strip that would leave a stem behind.
-    """
-    if len(word) <= 2:
+def _step1a(word: str) -> str:
+    """Plurals: sses -> ss, ies -> i, ss stays, trailing s goes."""
+    if word.endswith("sses") or word.endswith("ies"):
+        return word[:-2]
+    if word.endswith("ss"):
         return word
+    if word.endswith("s"):
+        return word[:-1]
+    return word
 
-    # -- step 1a: plurals ------------------------------------------------
-    if word.endswith("sses"):
-        word = word[:-2]
-    elif word.endswith("ies"):
-        word = word[:-2]
-    elif word.endswith("ss"):
-        pass
-    elif word.endswith("s"):
-        word = word[:-1]
 
-    # -- step 1b: -eed, -ed, -ing ----------------------------------------
-    second_pass = False
+def _step1b(word: str) -> str:
+    """Past tense and gerunds: -eed, -ed, -ing."""
+    tidy_up = False
     if word.endswith("eed"):
         if _measure(_cv_form(word[:-3])) > 0:
             word = word[:-1]
     elif word.endswith("ed"):
         if _has_vowel(_cv_form(word[:-2])):
             word = word[:-2]
-            second_pass = True
+            tidy_up = True
     elif word.endswith("ing"):
         if _has_vowel(_cv_form(word[:-3])):
             word = word[:-3]
-            second_pass = True
+            tidy_up = True
 
-    if second_pass:
-        form = _cv_form(word)
-        if word.endswith(("at", "bl", "iz")):
-            word += "e"
-        elif _ends_double_consonant(word, form) and word[-1] not in "lsz":
-            word = word[:-1]
-        elif _measure(form) == 1 and _ends_cvc(word, form):
-            word += "e"
+    if not tidy_up:
+        return word
 
-    # -- step 1c: terminal y ---------------------------------------------
+    # Stripping -ed/-ing can leave something unpronounceable, so patch it up:
+    # "conflat" -> "conflate", "hopp" -> "hop", "fil" -> "file".
+    form = _cv_form(word)
+    if word.endswith(("at", "bl", "iz")):
+        return word + "e"
+    if _ends_double_consonant(word, form) and word[-1] not in "lsz":
+        return word[:-1]
+    if _measure(form) == 1 and _ends_cvc(word, form):
+        return word + "e"
+    return word
+
+
+def _step1c(word: str) -> str:
+    """Terminal y becomes i, so "happy" and "happier" meet at "happi"."""
     if word.endswith("y") and _has_vowel(_cv_form(word[:-1])):
-        word = word[:-1] + "i"
+        return word[:-1] + "i"
+    return word
 
-    # -- steps 2 and 3: suffix substitutions, m > 0 ----------------------
-    for suffix, replacement in _STEP2:
+
+def _replace_suffix(word: str, rules) -> str:
+    """First matching rule in `rules` wins, and only if the stem it leaves has
+    m > 0.  Used for steps 2 and 3, which differ only in their rule table."""
+    for suffix, replacement in rules:
         if word.endswith(suffix):
-            if _measure(_cv_form(word[: -len(suffix)])) > 0:
-                word = word[: -len(suffix)] + replacement
+            stem_part = word[: -len(suffix)]
+            if _measure(_cv_form(stem_part)) > 0:
+                return stem_part + replacement
             break
+    return word
 
-    for suffix, replacement in _STEP3:
-        if word.endswith(suffix):
-            if _measure(_cv_form(word[: -len(suffix)])) > 0:
-                word = word[: -len(suffix)] + replacement
-            break
 
-    # -- step 4: strip derivational endings, m > 1 -----------------------
+def _step4(word: str) -> str:
+    """Strip derivational endings, but only off a stem with m > 1."""
     for suffix in _STEP4:
         if word.endswith(suffix):
-            stripped = word[: -len(suffix)]
-            # -ion only comes off something that still ends s or t, so
-            # "relation" reduces but "lion" does not.
-            if suffix == "ion" and not stripped.endswith(("s", "t")):
+            stem_part = word[: -len(suffix)]
+            # -ion only comes off something still ending s or t, so "relation"
+            # reduces but "lion" does not.
+            if suffix == "ion" and not stem_part.endswith(("s", "t")):
                 break
-            if _measure(_cv_form(stripped)) > 1:
-                word = stripped
+            if _measure(_cv_form(stem_part)) > 1:
+                return stem_part
             break
+    return word
 
-    # -- step 5a: terminal e ---------------------------------------------
+
+def _step5(word: str) -> str:
+    """Drop a trailing e, and collapse a double l, where the measure allows."""
     if word.endswith("e"):
-        stripped = word[:-1]
-        form = _cv_form(stripped)
-        measure = _measure(form)
-        if measure > 1 or (measure == 1 and not _ends_cvc(stripped, form)):
-            word = stripped
+        stem_part = word[:-1]
+        form = _cv_form(stem_part)
+        m = _measure(form)
+        if m > 1 or (m == 1 and not _ends_cvc(stem_part, form)):
+            word = stem_part
 
-    # -- step 5b: double l ------------------------------------------------
     form = _cv_form(word)
     if word.endswith("l") and _ends_double_consonant(word, form) and _measure(form) > 1:
         word = word[:-1]
-
     return word
+
+
+def stem(word: str) -> str:
+    """Return the Porter stem of `word`, which must already be lowercase.
+
+    Words of two letters or fewer come back unchanged — there is nothing to
+    strip that would leave a stem behind.  This is the guard in Porter's own C
+    implementation, marked there as a departure from the paper.
+    """
+    if len(word) <= 2:
+        return word
+    word = _step1a(word)
+    word = _step1b(word)
+    word = _step1c(word)
+    word = _replace_suffix(word, _STEP2)
+    word = _replace_suffix(word, _STEP3)
+    word = _step4(word)
+    return _step5(word)

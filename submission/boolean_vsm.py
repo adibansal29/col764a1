@@ -1,51 +1,31 @@
 """
 submission/boolean_vsm.py — Boolean retrieval + vector-space ranking.
 
-Required component (assignment Section 4.1): "supports conjunctive/disjunctive
-Boolean queries and a cosine-similarity vector-space ranking with a TF-IDF
-weighting scheme of your choice."
+Required component (assignment Section 4.1): "supports conjunctive/
+disjunctive Boolean queries and a cosine-similarity vector-space ranking
+with a TF-IDF weighting scheme of your choice."
 
-Two independent pieces:
+Two independent pieces to implement:
 
-1. Boolean retrieval — treat the query as an AND (conjunctive) or OR
-   (disjunctive) combination of its terms and return the matching document set,
-   unranked.  Useful as a candidate filter and as a sanity check on the index
-   itself.
+1. Boolean retrieval: given a query, treat it as an AND (conjunctive) or
+   OR (disjunctive) combination of terms and return the matching document
+   set — no ranking, just set membership. Useful as a fast candidate
+   filter and as a sanity check ("does my index even find the right
+   documents for this query?").
 
-2. Vector-space ranking — represent query and documents as TF-IDF weighted
-   vectors and rank by cosine similarity, using the weighting the repo
-   documents:
+2. Vector-space ranking: represent the query and each candidate document
+   as TF-IDF weighted vectors and rank by cosine similarity. A standard
+   TF-IDF weight for term t in document d:
 
-       w(t, d) = tf(t, d) * ln( N / df(t) )
+       w(t, d) = tf(t, d) * log( N / df(t) )
+
+   (log base is your choice — just be consistent), and cosine similarity
+   between query vector q and document vector d:
+
        sim(q, d) = (q . d) / (||q|| * ||d||)
 
-   Natural log throughout.  The assignment allows any TF-IDF scheme, and
-   sublinear tf (1 + ln tf) usually edges out raw tf in practice, but this is
-   the scheme the starter repo writes down and the one a correctness test would
-   reasonably check, so it is what is implemented here.  Note this IDF is *not*
-   BM25's: bm25.py uses the +1-smoothed Robertson-Sparck Jones form, which is
-   a different function and deliberately so.
-
-Note ln(N/df) is exactly zero for a term appearing in every document, so such
-terms drop out of both vectors — no weight, no contribution, no need to walk
-their postings at all.
-
-Cost model
-----------
-The expensive part of VSM is not scoring, it is ||d||: getting it for every
-document means visiting every posting in the index, because a document's norm
-depends on all the terms in it, not just the query's.  That is one full pass
-over the collection, and there is nowhere cheaper to get it from — an inverted
-index answers "which documents hold this term", and the norm asks the opposite
-question.
-
-So it is computed once, lazily, on the first vsm_score() call, and cached.
-Lazily rather than in build() because boolean_search() does not need norms and
-should not pay for them, and because retrieve.py submits BM25 — nothing in the
-graded path calls into this module at all.  A submission that did rank by VSM
-should call precompute_norms() from load_index() so the first query is not the
-one that pays; load time is not part of the efficiency score, first-query
-latency is.
+Both pieces should read from the same InvertedIndex you build in
+indexer.py.
 """
 import math
 from array import array
@@ -68,13 +48,16 @@ _doc_norms: Optional[Sequence[float]] = None
 
 
 def build(index: InvertedIndex) -> None:
-    """Bind the index this module reads from and drop any cached state.
+    """Optional: precompute anything VSM-specific (e.g. document vector
+    norms) from the InvertedIndex built in indexer.py.
 
-    Called from retrieve.load_index(), not retrieve.build_index() — the harness
-    runs those in separate processes, so these caches only need to exist in the
-    process answering queries.  Everything here derives from `index`, so none of
-    it reaches disk or counts against the index-size score.
-    """
+    Call this from retrieve.load_index(), not retrieve.build_index() —
+    the harness runs those two in separate processes, so any cache this
+    creates only needs to exist in the process that also calls
+    retrieve(). If you want a precomputed cache to persist across the
+    build/load boundary too, write it out via InvertedIndex.save() instead
+    (it then counts toward your index-size score) and rebuild the cache
+    here from the loaded index."""
     global _index, _idf, _doc_norms
     _index = index
     _idf = {}
@@ -105,12 +88,9 @@ def idf(term: str) -> float:
 # ---------------------------------------------------------------------------
 
 def boolean_search(query: str, mode: str = "and") -> List[str]:
-    """Return the unranked doc_ids matching `query`, as a conjunction
-    (`mode="and"`) or a disjunction (`mode="or"`) of its terms.
-
-    Results come back in corpus order, which makes them deterministic without
-    implying a ranking that Boolean retrieval does not produce.
-    """
+    """Return the (unranked) list of doc_ids matching `query`, treating it
+    as a conjunction (`mode="and"`) or disjunction (`mode="or"`) of its
+    terms."""
     index = _require_index()
     mode = mode.lower()
     if mode not in ("and", "or"):
@@ -193,8 +173,8 @@ def _document_norms() -> Sequence[float]:
 
 
 def vsm_score(query: str, k: int) -> List[Tuple[str, float]]:
-    """Return up to k (doc_id, score) pairs for `query`, ranked by TF-IDF cosine
-    similarity, highest score first."""
+    """Return up to k (doc_id, score) pairs for `query`, ranked by
+    TF-IDF cosine similarity, highest score first."""
     index = _require_index()
     if k <= 0 or index.N == 0:
         return []
