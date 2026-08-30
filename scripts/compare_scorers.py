@@ -1,17 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/compare_scorers.py — evaluate BM25, TF-IDF cosine (VSM) and Boolean
-retrieval over the same index, on the same topics, with the harness's own
-metric code.
-
-This produces the "table comparing Boolean/VSM vs. BM25 performance on the dev
-set" the report asks for (assignment Section 8).  Not part of the graded
-interface.
-
-Usage:
-    python scripts/compare_scorers.py --data data/toy
-    python scripts/compare_scorers.py --data data/full
-"""
 import argparse
 import os
 import sys
@@ -59,10 +45,6 @@ def main():
           lambda q: bm25.score(q, args.k, k1=args.k1, b=args.b))
     timed("TF-IDF cosine (VSM)", lambda q: boolean_vsm.vsm_score(q, args.k))
 
-    # Boolean returns a set, not a ranking. Scoring it at all means imposing an
-    # order, and corpus order is the only one it justifies — so these numbers
-    # say what unranked retrieval is worth under a rank-sensitive metric, which
-    # is the point of putting it in the table.
     for mode in ("and", "or"):
         timed(
             f"Boolean {mode.upper()} (unranked)",

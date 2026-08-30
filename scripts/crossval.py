@@ -1,41 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/crossval.py — how much of the tuned dev score is real?
-
-    python scripts/crossval.py --data data/full
-
-Every parameter in this submission (k1, b, fb_docs, fb_terms, lam) was chosen by
-looking at which value scored best across all 50 released dev topics, and the
-score then reported is the score on those same 50 topics.  That number is
-optimistic by construction: part of it is retrieval quality, part of it is
-having fitted the quirks of these particular queries.  The held-out topics are
-different queries over the same corpus, so only the first part survives.
-
-Cross-validation separates the two.  Split the topics into folds; for each fold,
-choose parameters using only the *other* folds, then score the held-out fold with
-that choice.  Every topic is scored exactly once by parameters picked without
-having seen it — the same situation as grading day.
-
-Two things come out:
-
-  * an honest performance estimate.  The gap against the all-topics optimum is
-    the part of the dev number that will not transfer.
-  * parameter stability, which is the more useful signal.  If every fold
-    independently lands on the same settings, they are a property of the
-    collection. If the folds disagree wildly, the sweep was reading noise and
-    the right response is to stop tuning and pick conservative values.
-
-Retrieval is run once per setting, not once per fold: which fold a topic belongs
-to has no effect on how it is retrieved, so per-topic scores are cached and the
-fold arithmetic is pure averaging over subsets afterwards.  That makes the
-cross-validation itself free; the grid pass is the whole cost.
-
-Limitations worth stating: ten topics per fold is small, so individual fold
-numbers are noisy even though their average is informative; and this measures
-overfitting rather than removing it.  It also cannot see bias shared by all 50
-dev topics — if the dev set as a whole is unrepresentative of the held-out set,
-nothing here will show it.
-"""
 import argparse
 import itertools
 import os
@@ -52,8 +14,6 @@ from submission import bm25, custom_scorer
 from submission.corpus_utils import load_corpus
 from submission.indexer import InvertedIndex, tokenize
 
-# Focused around the shipped setting rather than spanning the whole space: the
-# question here is whether that choice is stable, not where the optimum is.
 K1_VALUES = [1.6, 2.0, 2.4]
 B_VALUES = [0.5, 0.6, 0.7]
 FB_DOCS_VALUES = [20, 30, 40, 50]
@@ -62,8 +22,7 @@ LAM_VALUES = [0.3, 0.4, 0.5]
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", default="data/full")
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--folds", type=int, default=5)
@@ -78,23 +37,17 @@ def main():
     custom_scorer.build(index)
     print(f"{index!r}\n{len(queries)} topics\n")
 
-    settings = list(itertools.product(K1_VALUES, B_VALUES, FB_DOCS_VALUES,
-                                      FB_TERMS_VALUES, LAM_VALUES))
+    settings = list(itertools.product(K1_VALUES, B_VALUES, FB_DOCS_VALUES, FB_TERMS_VALUES, LAM_VALUES))
     print(f"evaluating {len(settings)} settings, caching per-topic nDCG@10")
 
-    # setting -> {qid: ndcg}. The relevance model does not depend on lam, so the
-    # loop is ordered to compute it once per (k1, b, fb_docs, fb_terms) and reuse
-    # it across every lam.
     per_topic = {}
     tokenised = {qid: Counter(tokenize(text)) for qid, text in queries}
     started = time.perf_counter()
     done = 0
     outer = len(K1_VALUES) * len(B_VALUES) * len(FB_DOCS_VALUES) * len(FB_TERMS_VALUES)
 
-    for k1, b, fb_docs, fb_terms in itertools.product(
-            K1_VALUES, B_VALUES, FB_DOCS_VALUES, FB_TERMS_VALUES):
-        models = {qid: custom_scorer.relevance_model(text, k1, b, fb_docs, fb_terms)
-                  for qid, text in queries}
+    for k1, b, fb_docs, fb_terms in itertools.product(K1_VALUES, B_VALUES, FB_DOCS_VALUES, FB_TERMS_VALUES):
+        models = {qid: custom_scorer.relevance_model(text, k1, b, fb_docs, fb_terms) for qid, text in queries}
         for lam in LAM_VALUES:
             run = {}
             for qid, _text in queries:
@@ -120,7 +73,6 @@ def main():
         scores = per_topic[setting]
         return statistics.mean(scores[q] for q in subset)
 
-    # What we would report if we tuned and scored on the same topics.
     optimistic_setting = max(settings, key=lambda s: mean_over(s, topic_ids))
     optimistic = mean_over(optimistic_setting, topic_ids)
 

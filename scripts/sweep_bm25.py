@@ -1,45 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/sweep_bm25.py — grid search over BM25's k1 and b on the dev topics.
-
-Produces the parameter search the report asks for (assignment Section 8:
-"your parameter search procedure for k1 and b, include a plot of nDCG@10 vs.
-the swept parameter").  Not part of the graded interface.
-
-    python scripts/sweep_bm25.py --data data/full
-    python scripts/sweep_bm25.py --data data/full --no-refine
-
-Method
-------
-Coarse grid first, then a finer grid around wherever the coarse pass landed.
-Two stages rather than one fine grid because the interesting region turns out
-to be small: a uniform fine grid spends most of its time on settings that were
-never going to win.
-
-Loop order matters more than it looks.  bm25 caches the per-document length
-normalisation keyed on (k1, b), so sweeping settings on the outside and queries
-on the inside pays one recompute per setting.  Inverted, it would pay one per
-query per setting — the same sweep, roughly fifty times the work.
-
-Reading the result
-------------------
-The dev set here is 50 topics, so the mean nDCG@10 carries a standard error of
-roughly ±0.02.  Differences smaller than that are noise, and picking the single
-best cell off a grid that fine is false precision — the argmax of a noisy
-surface is not the same thing as the best parameter.
-
-So the recommendation is not the argmax.  Every setting is scored again by the
-mean of itself and its neighbours in parameter space, and the best of *those*
-wins.  An isolated spike that happens to suit these 50 topics gets averaged
-down by the ordinary settings around it; a genuinely good region survives,
-because its neighbours are good too.  That is what generalises to the held-out
-topics, which is the whole reason the assignment separates dev from held-out
-(Section 2, learning objectives).
-
-The raw peak is reported alongside it, alongside how wide the plateau within
-one standard error is, so the gap between the two is visible rather than
-hidden.
-"""
 import argparse
 import csv
 import math
@@ -60,7 +18,6 @@ SHADES = " .:-=+*#%@"
 
 
 def frange(start, stop, step):
-    """Inclusive float range, rounded to kill accumulated binary error."""
     n = int(round((stop - start) / step))
     return [round(start + i * step, 6) for i in range(n + 1)]
 
@@ -73,7 +30,6 @@ def evaluate(queries, qrels, k, k1, b):
 
 
 def run_grid(queries, qrels, k, k1_values, b_values, seen, label):
-    """Evaluate every (k1, b) not already measured. Returns a list of rows."""
     rows = []
     todo = sum(1 for k1 in k1_values for b in b_values if (k1, b) not in seen)
     print(f"{label}: {len(k1_values)} x {len(b_values)} grid, {todo} new settings")
@@ -106,11 +62,6 @@ def run_grid(queries, qrels, k, k1_values, b_values, seen, label):
 
 
 def smooth(rows, k1_radius=0.2, b_radius=0.1):
-    """Score each setting by the mean nDCG of its neighbourhood.
-
-    A radius in parameter space rather than in grid steps, so the coarse and
-    refined passes can be pooled without the mixed resolution mattering.
-    """
     smoothed = []
     for row in rows:
         near = [other["ndcg@10"] for other in rows
@@ -143,7 +94,6 @@ def heatmap(rows, k1_values, b_values):
 
 
 def curve(rows, vary, fixed_name, fixed_value, width=52):
-    """One-dimensional slice through the grid — the plot the report wants."""
     points = sorted((r[vary], r["ndcg@10"]) for r in rows if r[fixed_name] == fixed_value)
     if len(points) < 2:
         return
@@ -183,10 +133,6 @@ def main():
     seen = {}
     step = 0.2
     coarse_k1 = frange(step, args.k1_max, step)
-    # b is a proportion of the length ratio, so [0, 1] is its whole domain and
-    # needs no extending. k1 has no upper bound, and on a collection where term
-    # repetition is genuinely informative the optimum can sit well past the
-    # textbook 1.2-2.0 — so if the sweep runs into its own ceiling, move it.
     coarse_b = frange(0.0, 1.0, 0.1)
     rows = run_grid(queries, qrels, args.k, coarse_k1, coarse_b, seen, "coarse")
 
@@ -218,8 +164,6 @@ def main():
     rows.sort(key=lambda r: -r["ndcg@10"])
     best = rows[0]
 
-    # Standard error of the mean across topics: the resolution limit on any
-    # comparison between two settings here.
     per_query = best["per_query_ndcg"]
     stderr = statistics.stdev(per_query) / math.sqrt(len(per_query))
 

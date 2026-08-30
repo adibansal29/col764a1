@@ -1,34 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/sweep_rm3.py — grid search over the RM3 feedback parameters.
-
-    python scripts/sweep_rm3.py --data data/full
-    python scripts/sweep_rm3.py --data data/full --k1 2.0 --b 0.6
-
-Three parameters, swept at fixed k1/b:
-
-    fb_docs    how many top documents the relevance model reads
-    fb_terms   how many expansion terms survive into the new query
-    lam        weight kept on the original query, 1.0 being no expansion at all
-
-k1 and b are held fixed rather than swept jointly. The full space is five
-dimensional and mostly empty; the cheaper and standard move is coordinate
-descent — tune BM25, tune feedback on top of it, then re-check BM25 once at the
-new setting to confirm it has not drifted.
-
-Same reading as scripts/sweep_bm25.py: 50 topics puts a standard error of
-roughly +/-0.035 on mean nDCG@10, so the single best cell of a grid this size is
-not a meaningful winner. The recommendation is the best *neighbourhood* — every
-setting rescored by the mean of its neighbours, so an isolated spike that
-happens to suit these topics gets averaged away and a genuinely good region
-survives.
-
-Feedback also has a failure mode plain BM25 does not: if the top documents are
-wrong, the model learns the wrong vocabulary and the second retrieval confidently
-goes further wrong. So this reports how many topics each setting *hurts* against
-no expansion, not just the mean — a setting that gains on average by wrecking a
-handful of topics is not the same as one that helps broadly.
-"""
 import argparse
 import csv
 import math

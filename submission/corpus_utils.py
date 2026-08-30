@@ -12,7 +12,6 @@ from typing import Iterator, List, Tuple
 
 
 def iter_corpus(path: str) -> Iterator[Tuple[str, str]]:
-    """Yield (doc_id, text) pairs one at a time."""
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()

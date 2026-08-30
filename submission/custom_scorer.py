@@ -21,9 +21,6 @@ from submission import bm25, forward_index
 from submission.forward_index import ForwardIndex
 from submission.indexer import InvertedIndex, tokenize
 
-# From scripts/sweep_rm3.py at k1=2.0, b=0.6. fb_docs=40 is well above the usual
-# 10 -- nDCG@10 was still climbing at 30 -- which works here because with ~490
-# relevant documents per topic the top 40 are still mostly on-topic.
 FB_DOCS = 40
 FB_TERMS = 30
 LAMBDA = 0.4
@@ -41,15 +38,10 @@ def build(index: InvertedIndex) -> None:
     global _index, _forward
     _index = index
     bm25.build(index)
-    _forward = (ForwardIndex.from_inverted(index, decoded=bm25.flat_postings())
-                if forward_index.available() else None)
+    _forward = (ForwardIndex.from_inverted(index, decoded=bm25.flat_postings()) if forward_index.available() else None)
 
 
-def relevance_model(query: str, k1: float, b: float,
-                    fb_docs: int = FB_DOCS,
-                    fb_terms: int = FB_TERMS) -> Optional[Dict[str, float]]:
-    """Term distribution estimated from the top documents, or None if there's
-    nothing usable to estimate from."""
+def relevance_model(query: str, k1: float, b: float, fb_docs: int = FB_DOCS, fb_terms: int = FB_TERMS) -> Optional[Dict[str, float]]:
     if _forward is None:
         return None
 
@@ -72,7 +64,6 @@ def relevance_model(query: str, k1: float, b: float,
             continue
         doc_weight = score / total_score
         term_ids, term_freqs = _forward.terms(doc_int)
-        # tolist() once rather than unboxing per access.
         for term_id, tf in zip(term_ids.tolist(), term_freqs.tolist()):
             model[term_id] += doc_weight * tf / length
 
@@ -88,14 +79,8 @@ def relevance_model(query: str, k1: float, b: float,
     return {vocabulary[term_id]: weight / mass for term_id, weight in top_terms}
 
 
-def interpolate(query_weights: Mapping[str, float],
-                expansion: Mapping[str, float],
-                lam: float) -> Dict[str, float]:
-    """lam * P(w|Q) + (1 - lam) * P(w|R).
+def interpolate(query_weights: Mapping[str, float], expansion: Mapping[str, float], lam: float) -> Dict[str, float]:
 
-    Separate from score() so a sweep over lam can reuse one relevance model --
-    the model doesn't depend on lam.
-    """
     query_mass = sum(query_weights.values())
     weights: Dict[str, float] = {
         term: lam * count / query_mass for term, count in query_weights.items()
@@ -105,11 +90,7 @@ def interpolate(query_weights: Mapping[str, float],
     return weights
 
 
-def score(query: str, k: int,
-          k1: float = 1.2, b: float = 0.75,
-          fb_docs: int = FB_DOCS,
-          fb_terms: int = FB_TERMS,
-          lam: float = LAMBDA) -> List[Tuple[str, float]]:
+def score(query: str, k: int, k1: float = 1.2, b: float = 0.75, fb_docs: int = FB_DOCS,fb_terms: int = FB_TERMS, lam: float = LAMBDA) -> List[Tuple[str, float]]:
     """Return up to k (doc_id, score) pairs for `query`, ranked by your
     own combined/custom scoring function, highest score first."""
     query_weights = Counter(tokenize(query))

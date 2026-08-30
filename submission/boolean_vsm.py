@@ -37,7 +37,7 @@ from submission.indexer import InvertedIndex, tokenize
 
 try:
     import numpy as _np
-except ImportError:  # pragma: no cover - exercised only where NumPy is absent
+except ImportError:
     _np = None
 
 _DTYPE = {1: "uint8", 2: "uint16", 4: "uint32"} if _np else {}
@@ -73,8 +73,6 @@ def _require_index() -> InvertedIndex:
 
 
 def idf(term: str) -> float:
-    """ln(N / df(t)), memoised.  Zero for a term in every document, and zero
-    for a term absent from the index (it weights nothing either way)."""
     value = _idf.get(term)
     if value is None:
         df = _index.document_frequency(term)
@@ -82,10 +80,6 @@ def idf(term: str) -> float:
         _idf[term] = value
     return value
 
-
-# ---------------------------------------------------------------------------
-# Boolean retrieval
-# ---------------------------------------------------------------------------
 
 def boolean_search(query: str, mode: str = "and") -> List[str]:
     """Return the (unranked) list of doc_ids matching `query`, treating it
@@ -101,9 +95,6 @@ def boolean_search(query: str, mode: str = "and") -> List[str]:
         return []
 
     if mode == "and":
-        # Intersect the rarest postings list first: the running result can only
-        # shrink, so starting small keeps every subsequent intersection cheap,
-        # and a term nothing contains ends the whole query immediately.
         ordered = sorted(terms, key=index.document_frequency)
         if index.document_frequency(ordered[0]) == 0:
             return []
@@ -121,22 +112,11 @@ def boolean_search(query: str, mode: str = "and") -> List[str]:
     return [doc_ids[doc_int] for doc_int in sorted(matches)]
 
 
-# ---------------------------------------------------------------------------
-# Vector-space ranking
-# ---------------------------------------------------------------------------
-
 def precompute_norms() -> None:
-    """Force the ||d|| pass now rather than on the first vsm_score() call."""
     _document_norms()
 
 
 def _document_norms() -> Sequence[float]:
-    """||d|| for every document, over the full TF-IDF vector.
-
-    A zero norm means every term in the document has zero IDF, so the document
-    is orthogonal to every query and its dot product is zero regardless; it is
-    stored as 1.0 purely so the division below stays finite.
-    """
     global _doc_norms
     if _doc_norms is not None:
         return _doc_norms
@@ -149,8 +129,7 @@ def _document_norms() -> Sequence[float]:
             if weight == 0.0:
                 continue
             gap_bytes, gap_width, tf_bytes, tf_width = index.postings_raw(term)
-            doc_ints = _np.cumsum(_np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]),
-                                  dtype=_np.intp)
+            doc_ints = _np.cumsum(_np.frombuffer(gap_bytes, dtype=_DTYPE[gap_width]), dtype=_np.intp)
             tfs = _np.frombuffer(tf_bytes, dtype=_DTYPE[tf_width]).astype(_np.float64)
             contribution = tfs * weight
             squares[doc_ints] += contribution * contribution
@@ -179,9 +158,6 @@ def vsm_score(query: str, k: int) -> List[Tuple[str, float]]:
     if k <= 0 or index.N == 0:
         return []
 
-    # Query vector, dropping terms that weigh nothing: absent from the index, or
-    # present in every document. Either way they contribute to neither the dot
-    # product nor ||q||.
     query_weights = {}
     for term, qtf in Counter(tokenize(query)).items():
         weight = idf(term)
@@ -193,10 +169,6 @@ def vsm_score(query: str, k: int) -> List[Tuple[str, float]]:
     query_norm = math.sqrt(sum(w * w for w in query_weights.values()))
     norms = _document_norms()
 
-    # Only the documents sharing a term with the query can score above zero, so
-    # accumulate the dot products sparsely and normalise at the end. Unlike
-    # bm25.py this stays a plain Python loop: VSM is graded on being correct
-    # rather than on latency, and it is not what retrieve() submits.
     dots: Dict[int, float] = {}
     get_dot = dots.get
     for term, query_weight in query_weights.items():
@@ -204,8 +176,7 @@ def vsm_score(query: str, k: int) -> List[Tuple[str, float]]:
         if entry is None:
             continue
         doc_ints, tfs = entry
-        # w(t,q) * w(t,d) = (qtf * idf) * (tf * idf), and the first factor is
-        # already in query_weight.
+
         factor = query_weight * idf(term)
         for doc_int, tf in zip(doc_ints, tfs):
             contribution = factor * tf
@@ -220,8 +191,6 @@ def vsm_score(query: str, k: int) -> List[Tuple[str, float]]:
     if not scores:
         return []
 
-    # Ranked on (score, -doc_int) so ties settle on the lower doc_int, matching
-    # the rule bm25.py uses.
     doc_ids = index.doc_ids
     top = nlargest(k, scores.items(), key=lambda pair: (pair[1], -pair[0]))
     return [(doc_ids[doc_int], value) for doc_int, value in top]

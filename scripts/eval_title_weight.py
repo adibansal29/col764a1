@@ -1,34 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/eval_title_weight.py — does boosting each document's opening tokens
-(a title proxy) improve ranking?
-
-    python scripts/eval_title_weight.py --data data/full
-
-The corpus embeds each paper's title as the first words of `text`: every
-sampled document opens with one, but 0 of 171,332 documents contain a newline
-and many have no punctuation between title and abstract, so exact title
-extraction is impossible. The implementable version is positional: count the
-first K indexed tokens of every document `w` times (BM25F-by-duplication),
-with document length including the duplicates so tf mass and length
-normalisation stay consistent.
-
-The boost lives here, not in the submission: during each variant's build this
-script swaps `indexer.tokenize` for a wrapper that appends (w-1) copies of the
-first K tokens, which produces exactly the same term counts and document
-length as doing the duplication inside `InvertedIndex.build()`. The query side
-is untouched — bm25/custom_scorer bind their own reference to the real
-tokenize at import time, and the patch is removed after each build anyway.
-
-Grid: K in {8, 16} (titles here run ~8-16 words), w in {2, 3}, plus the
-unboosted baseline. Decision rule as in every other experiment here: paired
-per-topic differences, and leave-one-out cross-validation over the grid.
-
-Ran 2026-08-25: every variant loses, monotonically in boost strength — plain
-BM25 0.6725 -> 0.6459 and BM25+RM3 0.7387 -> 0.6899 at the strongest boost —
-and LOO picks the unboosted baseline on all 50 folds. See docs/EXPERIMENTS.md
-for the reading.
-"""
 import argparse
 import gc
 import math

@@ -1,17 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/bench_indexer.py — build/save/load submission.indexer.InvertedIndex
-directly against a corpus, outside the harness.
-
-Not part of the graded interface; a dev tool for checking index-build time
-and on-disk size (assignment Section 7) before submission/retrieve.py is
-wired up to call it, or any time you want a quick read on those numbers
-without going through the full harness + metrics path.
-
-Usage:
-    python scripts/bench_indexer.py data/full/corpus.jsonl
-    python scripts/bench_indexer.py data/toy/corpus.jsonl
-"""
 import argparse
 import os
 import sys

@@ -1,33 +1,3 @@
-#!/usr/bin/env python
-"""
-scripts/eval_feedback_variants.py — the ablation behind the "reformulations
-measured and rejected" note in submission/custom_scorer.py.
-
-    python scripts/eval_feedback_variants.py --data data/full
-
-Two changes to how the relevance model is formed, evaluated factorially at the
-shipped (k1, b, fb_docs, fb_terms, lam):
-
-    contrast   weight feedback documents by (score - weakest score) instead of
-               by raw score share, so the first-pass ranking discriminates
-               harder within the feedback set
-    df guards  drop expansion candidates with df above a fraction of N (the
-               collection-wide words) or below a floor (one-document noise)
-
-Both are textbook-reasonable on a general collection; the point of this script
-is that both *measurably hurt on this one* (see the custom_scorer.py docstring
-for the numbers and the reading). The variant model builders live here rather
-than as toggles in the submission so the shipped code keeps exactly one
-formulation; this file is the receipt that the alternatives were tried.
-
-Selection bias is handled the same way scripts/crossval.py handles it —
-leave-one-out over topics: pick the best cell without the held-out topic,
-score the held-out topic under that pick, average. A cell that only wins by
-fitting particular topics loses its wins exactly when they are held out.
-
-Ran 2026-08-24: the unmodified formulation (contrast off, guards off) wins,
-and LOO picks it on all 50 folds.
-"""
 import argparse
 import itertools
 import math
@@ -58,11 +28,6 @@ OLD = (False, 1.0, 1)                     # the shipped formulation
 
 
 def variant_relevance_model(index, forward, query, contrast, df_cap, min_df):
-    """custom_scorer.relevance_model with the two experimental knobs applied.
-
-    Deliberately a reimplementation against the same public index surface, so
-    the submission module carries no experiment-only parameters.
-    """
     query_weights = Counter(tokenize(query))
     if not query_weights:
         return None
