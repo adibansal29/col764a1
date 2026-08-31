@@ -183,7 +183,7 @@ def main():
     print(f"topic-level standard error: +/-{stderr:.4f} over {len(per_query)} topics")
     print(f"within one standard error:  {len(plateau)} of {len(rows)} settings, "
           f"k1 {k1_range[0]:.2f}-{k1_range[1]:.2f}, b {b_range[0]:.3f}-{b_range[1]:.3f}")
-    print(f"\nrecommended (best neighbourhood, not the single best cell):")
+    print("\nrecommended (best neighbourhood, not the single best cell):")
     print(f"  SCORER_K1 = {pick['k1']}")
     print(f"  SCORER_B  = {pick['b']}")
     print(f"  nDCG@10 {pick['ndcg@10']:.4f} here, {smoothed_score:.4f} averaged over "

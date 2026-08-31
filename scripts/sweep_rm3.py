@@ -111,7 +111,7 @@ def main():
           f"lam={best['lam']}  ->  nDCG@10 {best['ndcg@10']:.4f}")
     print(f"topic-level standard error: +/-{stderr:.4f} over {len(values)} topics")
     print(f"within one standard error:  {len(plateau)} of {len(rows)} settings")
-    print(f"\nrecommended (best neighbourhood, not the single best cell):")
+    print("\nrecommended (best neighbourhood, not the single best cell):")
     print(f"  FB_DOCS  = {pick['fb_docs']}")
     print(f"  FB_TERMS = {pick['fb_terms']}")
     print(f"  LAMBDA   = {pick['lam']}")

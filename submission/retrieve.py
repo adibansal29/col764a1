@@ -44,7 +44,6 @@ persist-in-build / reconstruct-in-load shape.
 from typing import List, Optional, Tuple
 
 from submission import bm25, custom_scorer
-from submission.corpus_utils import iter_corpus
 from submission.indexer import InvertedIndex
 
 
@@ -66,7 +65,7 @@ def build_index(corpus_path: str, index_dir: str) -> None:
     is concerned.
     """
     index = InvertedIndex()
-    index.build(iter_corpus(corpus_path))
+    index.build_from_path(corpus_path)
     index.save(index_dir)
 
 
